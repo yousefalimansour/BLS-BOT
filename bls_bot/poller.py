@@ -63,7 +63,9 @@ async def poll_account(
                             netlog = None
                         await session.close()
                     netlog = NetLogger(acc_dir / "netlogs", account.name)
-                    context = await open_account_context(browser, st_path)
+                    context = await open_account_context(
+                        browser, st_path, stealth=cfg.settings.stealth
+                    )
                     session = SiteSession(
                         context, cfg.site, account.email, account.password, st_path,
                         signatures=cfg.signatures, netlog=netlog,

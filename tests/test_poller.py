@@ -28,6 +28,8 @@ def _cfg():
         backoff_max_seconds=0.02,
         overloaded_retry_seconds=0.01,
         max_consecutive_challenges=3,
+        stealth=False,
+        browser_channel="",
     )
     return SimpleNamespace(
         settings=settings,
@@ -62,7 +64,7 @@ def _run(monkeypatch, tmp_path, script):
         async def close(self):
             pass
 
-    async def fake_context(browser, path):
+    async def fake_context(browser, path, **kwargs):
         calls["contexts"] += 1
         return object()
 

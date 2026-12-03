@@ -83,7 +83,9 @@ async def run(cfg: Config, state_root: Path) -> None:
             pass  # signal handlers unsupported on this platform (e.g. Windows)
 
     async with async_playwright() as pw:
-        browser = await launch_browser(pw, headless=cfg.settings.headless)
+        browser = await launch_browser(
+            pw, headless=cfg.settings.headless, channel=cfg.settings.browser_channel
+        )
         tasks = [
             asyncio.create_task(
                 poll_account(cfg, acc, browser, notifier, stop, state_root),

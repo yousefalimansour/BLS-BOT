@@ -109,6 +109,12 @@ class SettingsCfg:
     heartbeat_hours: float = 6.0
     headless: bool = True
     log_level: str = "INFO"
+    # Anti-detection options (see README "Bypassing Cloudflare bot detection"):
+    # stealth: inject playwright-stealth patches to hide automation fingerprints
+    stealth: bool = False
+    # browser_channel: "" = bundled Chromium (default), "chrome" = real installed
+    # Chrome, "msedge" = Edge. Real Chrome has genuine GPU/plugin fingerprints.
+    browser_channel: str = ""
 
 
 @dataclass
@@ -187,6 +193,8 @@ def load_config(path: str | Path) -> Config:
             heartbeat_hours=float(settings_raw.get("heartbeat_hours", 6)),
             headless=bool(settings_raw.get("headless", True)),
             log_level=str(settings_raw.get("log_level", "INFO")),
+            stealth=bool(settings_raw.get("stealth", False)),
+            browser_channel=str(settings_raw.get("browser_channel") or ""),
         )
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"settings: invalid value: {exc}")

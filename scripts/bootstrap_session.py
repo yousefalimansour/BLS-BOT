@@ -55,10 +55,15 @@ async def _is_logged_in(page, logged_in_selector: str) -> bool:
 
 
 async def bootstrap_account(pw, name: str, login_url: str, state_root: Path, cfg: Config) -> bool:
+    from bls_bot.browser import launch_browser, open_account_context
+
     st_path = storage_state_path(state_root, name)
-    browser = await pw.chromium.launch(headless=False)
-    kwargs = {"storage_state": str(st_path)} if st_path.exists() else {}
-    context = await browser.new_context(**kwargs)
+    browser = await launch_browser(
+        pw, headless=False, channel=cfg.settings.browser_channel
+    )
+    context = await open_account_context(
+        browser, st_path if st_path.exists() else None, stealth=cfg.settings.stealth
+    )
     page = await context.new_page()
     await page.goto(login_url, wait_until="networkidle", timeout=30_000)
 

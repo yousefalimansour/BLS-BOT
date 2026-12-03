@@ -93,3 +93,7 @@ settings:
   # First run on your own machine: set false, watch the login, fix selectors.
   headless: true
   log_level: "INFO"
+  # Anti-detection: inject playwright-stealth patches (hides automation signals)
+  stealth: false
+  # Use real Chrome/Edge instead of bundled Chromium: "" / "chrome" / "msedge"
+  browser_channel: ""
