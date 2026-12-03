@@ -1,0 +1,95 @@
+# bls-bot configuration. Copy to config.yaml and fill in (config.yaml is gitignored).
+# Run `python -m bls_bot check-config` - it lists every value still marked TODO.
+# Do the recon in RECON-CHECKLIST.md first; the TODO values below depend on it.
+
+site:
+  # Portal named in the meeting notes:
+  base_url: "https://spain-mauritania.blsinternational.com"
+  # TODO recon (step 1): confirm the login page path. A 2026-12-02 screenshot
+  # of the real site showed a plain Email+Password form with NO visible
+  # captcha, reached from the bare domain - likely "/" (root redirects to the
+  # login form when logged out), but the exact path was cut off in that
+  # screenshot. Confirm with bootstrap_session.py: after it opens the browser,
+  # check the window's address bar / page title.
+  login_path: "/TODO-login-url"
+  # CONFIRMED 2026-12-02 from a live screenshot's address bar: logged-in ->
+  # Manage -> an existing appointment's "More actions" -> "Continue to slot
+  # selection" lands exactly here. This page shows either the Normal/Premium
+  # slot grid with a calendar, or "No slots available right now" when empty.
+  # Each account must already have an appointment application in the
+  # "TBD / Pick a slot" state for this URL to show the calendar (the admin
+  # creates that application by hand first - see README "Day-to-day").
+  check_url: "https://spain-mauritania.blsinternational.com/manage-appointments"
+  # TODO recon (step 3): CSS selector matching AVAILABLE slot elements only -
+  # NOT the greyed-out/booked ones. The real page (screenshot) shows pill-
+  # shaped time buttons (e.g. "8:50 AM") grouped under "Normal" and "Premium"
+  # headers; one can be pre-selected (checkmark). Inspect the real DOM
+  # (right-click a time -> Inspect) rather than guessing: a class name here
+  # that only LOOKS plausible can silently match zero or the wrong elements.
+  slot_selector: "TODO-slot-selector"
+  # Attribute on the slot element holding its date (e.g. "data-date").
+  # NOTE: the same screenshot shows a date-picker calendar to the left of the
+  # slot grid, colour/legend-coded by availability ("High availability" /
+  # "Limited" / "Almost full" / "Not available" / weekends / holidays) - so a
+  # day being clickable is not the same as "has slots". If the real markup
+  # separates day-availability from time-slot availability, slot_selector
+  # above should target the TIME buttons (which only exist once a day with
+  # slots is selected), not the calendar days.
+  date_attribute: "data-date"
+  # Optional: a selector present ONLY when logged in (e.g. the footer nav
+  # item "Manage", only shown once authenticated per the 2026-12-02
+  # screenshots). When set, this is the authoritative "session valid" check,
+  # more reliable than "no login form visible" on pages with decoy fields.
+  # Leave blank to fall back to "no login form visible".
+  # logged_in_selector: "text=Manage"
+
+accounts:
+  # One entry per admin account (notes: separate username/password per admin,
+  # one booking per account). Each gets an isolated browser context + state dir.
+  # Each account needs an appointment APPLICATION already created (Book ->
+  # fill form -> it lands "In progress / TBD - Pick a slot") before the bot
+  # can see a calendar at check_url - see README "Day-to-day operation".
+  - name: admin1
+    email: "TODO-account1@example.com"
+    password: "TODO"
+  - name: admin2
+    email: "TODO-account2@example.com"
+    password: "TODO"
+
+telegram:
+  # @BotFather -> bot token; @userinfobot -> your chat id.
+  bot_token: "TODO"
+  chat_id: "TODO"
+  # Optional: a second chat for low-urgency noise (session warm, backoff
+  # retries, startup, heartbeat), so chat_id stays reserved for NEW SLOTS,
+  # blocked/rate-limited, and "a task stopped" alerts. Leave blank to send
+  # everything to chat_id (same behaviour as before this setting existed).
+  status_chat_id: ""
+
+# Optional: page-text signatures used to classify what a poll actually saw.
+# Sensible defaults are built in (seeded from docs/REPOS.md's survey of other
+# BLS portals, plus the confirmed Mauritania "no slots available right now"
+# text) - only list a category here to ADD TO or REPLACE its defaults.
+# Categories: blocked, rate_limited, overloaded, needs_human, no_slots.
+# Matched case-insensitively as substrings of the page HTML.
+# signatures:
+#   needs_human:
+#     - "please select all boxes"   # confirm the real captcha text in recon
+
+settings:
+  # Jittered poll interval, seconds. Defaults are deliberately modest -
+  # read README "Honest race math" before lowering them.
+  min_interval_seconds: 45
+  max_interval_seconds: 90
+  backoff_initial_seconds: 120
+  backoff_max_seconds: 1800
+  # Short, quiet retry after a transient site overload (5xx / "temporarily
+  # unavailable") - common exactly when slots drop. No alert, no exponential
+  # growth, so a drop is not missed while the site briefly struggles.
+  overloaded_retry_seconds: 30
+  max_consecutive_challenges: 3
+  # Telegram "still alive" ping every N hours (0 = off).
+  heartbeat_hours: 6
+  # First run on your own machine: set false, watch the login, fix selectors.
+  headless: true
+  log_level: "INFO"

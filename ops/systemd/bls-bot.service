@@ -1,0 +1,26 @@
+# BLS slot monitor (alert-only skeleton).
+# Adjust User= and WorkingDirectory= to your VPS layout, then:
+#   sudo cp ops/systemd/bls-bot.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now bls-bot
+# Logs: journalctl -u bls-bot -f
+
+[Unit]
+Description=BLS slot monitor (alert-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=CHANGE_ME
+WorkingDirectory=/opt/bls-bot
+ExecStart=/opt/bls-bot/.venv/bin/python -m bls_bot run
+# Unbuffered stdout so every line reaches journalctl immediately.
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=30
+# SIGTERM lets the orchestrator cancel account tasks and close the browser.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
