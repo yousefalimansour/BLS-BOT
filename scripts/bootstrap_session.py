@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import random
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bls_bot.bls_site import LOGIN_FIELD_SELECTOR  # noqa: E402
+from bls_bot.bls_site import LOGIN_FIELD_SELECTOR, PASSWORD_FIELD_SELECTOR  # noqa: E402
 from bls_bot.config import Config, ConfigError, load_config  # noqa: E402
 from bls_bot.session_store import storage_state_path  # noqa: E402
 
@@ -48,7 +50,23 @@ async def _first_visible(page, selector: str):
     return None
 
 
+FRAUD_SIGNALS = [
+    "spainfraudcheck", "unusual activity detected", "BLS_Alert", "requires verification"
+]
+
+
+async def _is_fraud_page(page) -> bool:
+    url = page.url.lower()
+    try:
+        content = (await page.content()).lower()
+    except Exception:
+        content = ""
+    return any(s.lower() in url or s.lower() in content for s in FRAUD_SIGNALS)
+
+
 async def _is_logged_in(page, logged_in_selector: str) -> bool:
+    if await _is_fraud_page(page):
+        return False  # fraud check page ≠ logged in
     if logged_in_selector:
         return await _first_visible(page, logged_in_selector) is not None
     return await _first_visible(page, LOGIN_FIELD_SELECTOR) is None
@@ -67,23 +85,88 @@ async def bootstrap_account(pw, name: str, login_url: str, state_root: Path, cfg
     page = await context.new_page()
     await page.goto(login_url, wait_until="networkidle", timeout=30_000)
 
+    if await _is_fraud_page(page):
+        print(f"[{name}] ⛔  FRAUD CHECK PAGE — account blocked by BLS (URL: {page.url})")
+        print(f"[{name}]    Check legendary.shalan@gmail.com for a BLS verification email.")
+        print(f"[{name}]    Or use: python scripts/bootstrap_with_profile.py")
+        await browser.close()
+        return False
+
     if await _is_logged_in(page, cfg.site.logged_in_selector):
         print(f"[{name}] saved session looks valid on the login page - nothing to do.")
+        st_path.parent.mkdir(parents=True, exist_ok=True)
+        await context.storage_state(path=str(st_path))
         await browser.close()
         return True
 
-    print(f"[{name}] log in by hand in the opened browser window")
-    print(f"[{name}] (solve any captcha / 2FA there - this script never touches them)")
-    input(f"[{name}] press Enter here once you are logged in... ")
+    # --- Attempt auto-login first --------------------------------------------
+    acc = next((a for a in cfg.accounts if a.name == name), None)
+    if acc:
+        print(f"[{name}] Attempting auto-login as {acc.email}...")
+        email_field = await _first_visible(page, LOGIN_FIELD_SELECTOR)
+        pw_field = await _first_visible(page, PASSWORD_FIELD_SELECTOR)
+        if email_field and pw_field:
+            await email_field.click()
+            await asyncio.sleep(0.3 + random.random() * 0.3)
+            await email_field.type(acc.email, delay=60 + random.random() * 60)
+            await asyncio.sleep(0.4 + random.random() * 0.4)
+            await pw_field.click()
+            await asyncio.sleep(0.2 + random.random() * 0.3)
+            await pw_field.type(acc.password, delay=70 + random.random() * 50)
+            await asyncio.sleep(1.2 + random.random() * 0.8)
+            submit_loc = page.locator(
+                'button[type="submit"], input[type="submit"], '
+                'button:has-text("Login"), button:has-text("Sign in")'
+            )
+            if await submit_loc.count() > 0:
+                await submit_loc.first.click()
+            else:
+                await pw_field.press("Enter")
+            # Give reCAPTCHA time to verify
+            try:
+                await page.wait_for_url(
+                    lambda url: any(
+                        p in url for p in ("/my-account", "/manage", "/booking", "/appointments")
+                    ),
+                    timeout=15_000,
+                )
+                if await _is_logged_in(page, cfg.site.logged_in_selector):
+                    print(f"[{name}] Auto-login succeeded!")
+                    st_path.parent.mkdir(parents=True, exist_ok=True)
+                    await context.storage_state(path=str(st_path))
+                    print(f"[{name}] Session saved -> {st_path}")
+                    await browser.close()
+                    return True
+            except Exception:
+                pass
+            print(f"[{name}] Auto-login did not complete (reCAPTCHA may require manual solve).")
 
-    # verify: reopen the login page in a fresh tab - a valid session should not show the form
-    check = await context.new_page()
-    await check.goto(login_url, wait_until="networkidle", timeout=30_000)
-    logged_in = await _is_logged_in(check, cfg.site.logged_in_selector)
-    await check.close()
+    print(f"\n[{name}] ════════════════════════════════════════════════════")
+    print(f"[{name}]  A browser window is open — log in there by hand.")
+    print(f"[{name}]  Solve any CAPTCHA or 2FA in the browser itself.")
+    print(f"[{name}]  This script saves automatically once it detects")
+    print(f"[{name}]  that you are logged in (polls every 2 seconds).")
+    print(f"[{name}] ════════════════════════════════════════════════════")
+
+    # Poll until the session is valid (up to 10 minutes)
+    deadline = time.monotonic() + 600
+    last_status = time.monotonic()
+    logged_in = False
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2)
+        try:
+            if await _is_logged_in(page, cfg.site.logged_in_selector):
+                logged_in = True
+                break
+        except Exception:
+            pass
+        if time.monotonic() - last_status >= 15:
+            remaining = int(deadline - time.monotonic())
+            print(f"[{name}] waiting for login… {remaining}s left  (URL: {page.url})")
+            last_status = time.monotonic()
 
     if not logged_in:
-        print(f"[{name}] login page still shows the form - session did not stick; NOT saved.")
+        print(f"[{name}] timed out waiting for login — session NOT saved.")
         await browser.close()
         return False
 

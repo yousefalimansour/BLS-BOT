@@ -239,7 +239,11 @@ def load_config(path: str | Path) -> Config:
             )
         if not isinstance(val, list) or not all(isinstance(s, str) for s in val):
             raise ConfigError(f"signatures.{key}: must be a list of strings")
-        signatures[key] = [s for s in val if s.strip()]
+        new_sigs = [s for s in val if s.strip()]
+        # Extend the defaults rather than replace them (ADD TO behaviour).
+        for sig in new_sigs:
+            if sig not in signatures[key]:
+                signatures[key].append(sig)
 
     return Config(
         site=site, accounts=accounts, settings=settings, telegram=telegram,

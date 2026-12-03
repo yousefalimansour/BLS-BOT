@@ -148,10 +148,24 @@ class SiteSession:
         self._sig = signatures or {k: list(v) for k, v in DEFAULT_SIGNATURES.items()}
         self._last_state_save = 0.0
         self._netlog = netlog
+        # One persistent page — reused across login and availability checks so
+        # the server never sees a "new tab" that could trigger session invalidation.
+        self._page = None
         if netlog:
             netlog.attach(context)
 
+    async def _get_page(self):
+        """Return the persistent page, creating it if needed."""
+        if self._page is None or self._page.is_closed():
+            self._page = await self._context.new_page()
+        return self._page
+
     async def close(self) -> None:
+        try:
+            if self._page and not self._page.is_closed():
+                await self._page.close()
+        except Exception:
+            pass
         try:
             await self._context.close()
         except Exception:
@@ -264,58 +278,105 @@ class SiteSession:
     # --- login -------------------------------------------------------------
 
     async def ensure_logged_in(self) -> None:
-        """Open the login page; log in only if the stored session is not valid."""
-        page = await self._context.new_page()
-        try:
-            response = await page.goto(
-                self._login_url, wait_until="networkidle", timeout=30_000
+        """Navigate to the login page on the persistent page; log in if needed.
+
+        Uses one persistent page across all operations so the server never sees
+        a new tab (which can trigger "Session invalidated for security").
+        """
+        page = await self._get_page()
+        response = await page.goto(
+            self._login_url, wait_until="networkidle", timeout=30_000
+        )
+        if self._netlog:
+            await self._netlog.capture(page, "login-page")
+        await self._raise_for_page(page, response, "login page")
+
+        if await self._is_logged_in(page):
+            log.info("existing session looks valid, skipping login")
+            if self._netlog:
+                await self._netlog.capture(page, "session-reused")
+            await self._refresh_state()
+            return
+
+        email_field = await self._first_visible(page, LOGIN_FIELD_SELECTOR)
+        password_field = await self._first_visible(page, PASSWORD_FIELD_SELECTOR)
+        if email_field is None or password_field is None:
+            await self._snapshot(page, "login-unrecognised")
+            if self._netlog:
+                await self._netlog.capture(page, "login-no-form")
+            raise RuntimeError(
+                "login page shows neither a usable login form nor a logged-in "
+                "marker - selectors likely need recon (RECON-CHECKLIST.md step 1)"
             )
-            if self._netlog:
-                await self._netlog.capture(page, "login-page")
-            await self._raise_for_page(page, response, "login page")
 
-            if await self._is_logged_in(page):
-                log.info("existing session looks valid, skipping login")
-                if self._netlog:
-                    await self._netlog.capture(page, "session-reused")
-                await self._refresh_state()
-                return
+        log.info("logging in as %s", self._email)
+        # Type key-by-key with realistic delays — reCAPTCHA Enterprise scores
+        # keystroke patterns; fill() sends the whole value at once (bot-like).
+        await email_field.click()
+        await asyncio.sleep(0.3 + random.random() * 0.3)
+        await email_field.type(self._email, delay=60 + random.random() * 60)
+        await asyncio.sleep(0.4 + random.random() * 0.4)
+        await password_field.click()
+        await asyncio.sleep(0.3 + random.random() * 0.2)
+        await password_field.type(self._password, delay=70 + random.random() * 50)
+        await asyncio.sleep(1.2 + random.random() * 0.8)
+        # Try the submit button first; fall back to Enter on the password field
+        submit_loc = page.locator(
+            'button[type="submit"], input[type="submit"], '
+            'button:has-text("Login"), button:has-text("Sign in")'
+        )
+        if await submit_loc.count() > 0:
+            await submit_loc.first.click()
+        else:
+            await password_field.press("Enter")
+        # Wait up to 15 s for the reCAPTCHA -> login POST -> redirect cycle
+        try:
+            await page.wait_for_url(
+                lambda url: any(
+                    p in url for p in ("/my-account", "/manage", "/booking", "/appointments")
+                ),
+                timeout=15_000,
+            )
+        except Exception:
+            await page.wait_for_load_state("networkidle", timeout=12_000)
+        if self._netlog:
+            await self._netlog.capture(page, "after-login-submit")
 
-            email_field = await self._first_visible(page, LOGIN_FIELD_SELECTOR)
-            password_field = await self._first_visible(page, PASSWORD_FIELD_SELECTOR)
-            if email_field is None or password_field is None:
-                await self._snapshot(page, "login-unrecognised")
-                if self._netlog:
-                    await self._netlog.capture(page, "login-no-form")
-                raise RuntimeError(
-                    "login page shows neither a usable login form nor a logged-in "
-                    "marker - selectors likely need recon (RECON-CHECKLIST.md step 1)"
-                )
-
-            log.info("logging in as %s", self._email)
-            await email_field.fill(self._email)
-            await password_field.fill(self._password)
-            await asyncio.sleep(1.0 + random.random())  # small human-ish pause
-            await page.locator(
-                'button[type="submit"], input[type="submit"], '
-                'button:has-text("login"), button:has-text("sign in")'
-            ).first.click()
-            await page.wait_for_load_state("networkidle")
-            if self._netlog:
-                await self._netlog.capture(page, "after-login-submit")
-
-            await self._raise_for_page(page, None, "after login submit")
-            if not await self._is_logged_in(page):
-                raise RuntimeError(
-                    "login did not stick - check credentials / selectors "
-                    "(RECON-CHECKLIST.md step 1)"
-                )
-            await self._save_state()
-            log.info("login OK, storage state saved")
-        finally:
-            await page.close()
+        await self._raise_for_page(page, None, "after login submit")
+        if not await self._is_logged_in(page):
+            raise RuntimeError(
+                "login did not stick - check credentials / selectors "
+                "(RECON-CHECKLIST.md step 1)"
+            )
+        await self._save_state()
+        log.info("login OK, storage state saved")
 
     # --- availability ------------------------------------------------------
+
+    async def _spa_navigate(self, page, url: str):
+        """Navigate via SPA routing (click link) to avoid a full page reload.
+
+        A full reload re-runs the React app's auth check from scratch, which
+        can get a 401 "Session invalidated for security" even with valid cookies.
+        Clicking an internal link keeps the already-authenticated React context
+        alive and avoids that re-check.
+
+        Falls back to page.goto() if no matching link is found.
+        Returns the Playwright Response when a full goto() was used, or None
+        for a SPA link-click (no HTTP response object in that case).
+        """
+        # Try to find an internal anchor link pointing to the target path
+        target_path = url.split(self._base)[-1] if self._base in url else url
+        try:
+            link = page.locator(f'a[href="{target_path}"]').first
+            if await link.count() > 0 and await link.is_visible():
+                await link.click()
+                await page.wait_for_load_state("networkidle", timeout=20_000)
+                return None
+        except Exception:
+            pass
+        # Fallback: full navigation — return the response so callers can inspect status
+        return await page.goto(url, wait_until="networkidle", timeout=30_000)
 
     async def fetch_availability(self) -> dict[str, list[str]]:
         """Return {date: [slot labels]} found on the configured check page.
@@ -329,34 +390,33 @@ class SiteSession:
                             RateLimited / SiteOverloaded per _raise_for_page
         An empty page never produces a NEW SLOTS alert.
         """
-        page = await self._context.new_page()
+        page = await self._get_page()
+        # SPA navigation keeps the authenticated React context alive.
+        # page.goto() would reload the app and re-run auth/session, which the
+        # server invalidates with 401 on the second load ("Session invalidated
+        # for security") even though the cookie is valid.
+        response = await self._spa_navigate(page, self._check_url)
+        if self._netlog:
+            await self._netlog.capture(page, "check-page")
+        await self._raise_for_page(page, response, "check page")
+
         try:
-            response = await page.goto(
-                self._check_url, wait_until="networkidle", timeout=30_000
-            )
-            if self._netlog:
-                await self._netlog.capture(page, "check-page")
-            await self._raise_for_page(page, response, "check page")
+            await page.wait_for_selector(self._slot_selector, timeout=10_000)
+        except PlaywrightTimeoutError:
+            return await self._empty_result(page)
 
-            try:
-                await page.wait_for_selector(self._slot_selector, timeout=10_000)
-            except PlaywrightTimeoutError:
-                return await self._empty_result(page)
-
-            slots: dict[str, list[str]] = {}
-            for el in await page.locator(self._slot_selector).all():
-                date = await el.get_attribute(self._date_attribute)
-                label = (await el.inner_text()).strip().replace("\n", " ")
-                if not date:
-                    date = label[:32]
-                if date:
-                    slots.setdefault(date, []).append(label)
-            if slots and self._netlog:
-                await self._netlog.capture(page, "slots-found")
-            await self._refresh_state()
-            return slots
-        finally:
-            await page.close()
+        slots: dict[str, list[str]] = {}
+        for el in await page.locator(self._slot_selector).all():
+            date = await el.get_attribute(self._date_attribute)
+            label = (await el.inner_text()).strip().replace("\n", " ")
+            if not date:
+                date = label[:32]
+            if date:
+                slots.setdefault(date, []).append(label)
+        if slots and self._netlog:
+            await self._netlog.capture(page, "slots-found")
+        await self._refresh_state()
+        return slots
 
     async def _empty_result(self, page) -> dict[str, list[str]]:
         """No slot elements matched - decide what that actually means."""

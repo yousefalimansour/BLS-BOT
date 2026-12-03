@@ -89,24 +89,38 @@ async def book_slot(
     -------
     dict with keys: success (bool), url (str), screenshot (str|None), html (str|None)
     """
-    page = await session._context.new_page()
+    # Reuse the persistent page — it is already on the slot grid from
+    # fetch_availability.  Opening a new page triggers "Session invalidated"
+    # (React SPA re-runs auth/session on a fresh load).  Do NOT close this
+    # page at the end; session.close() handles that.
+    page = await session._get_page()
     result: dict = {"success": False, "url": "", "screenshot": None, "html": None}
     try:
-        log.info("[booker] navigating to slot page for %s / %s", date, slot_label)
-        resp = await page.goto(session._check_url, wait_until="networkidle", timeout=30_000)
-        await session._raise_for_page(page, resp, "booking: check page")
         result["url"] = page.url
 
-        # Wait for slot grid to render
+        # Slot grid should already be visible — the caller (poller) invokes us
+        # immediately after fetch_availability(), which left the page on check_url
+        # with the slot selector already matched.  Give it a short grace period
+        # in case a React re-render is still in progress.
         try:
             await page.wait_for_selector(
-                session._slot_selector, timeout=15_000
+                session._slot_selector, timeout=10_000
             )
         except Exception:
-            log.warning("[booker] slot selector timed out - slots may have disappeared")
-            result["reason"] = "slots disappeared before booking"
-            await _save_proof(page, proof_dir, "booking-no-slots", result)
-            return result
+            # Grid gone — navigate back via SPA link (preserves auth context)
+            log.info("[booker] slot grid not visible, re-navigating via SPA link")
+            await session._spa_navigate(page, session._check_url)
+            await session._raise_for_page(page, None, "booking: re-navigate")
+            result["url"] = page.url
+            try:
+                await page.wait_for_selector(
+                    session._slot_selector, timeout=15_000
+                )
+            except Exception:
+                log.warning("[booker] slot selector timed out - slots may have disappeared")
+                result["reason"] = "slots disappeared before booking"
+                await _save_proof(page, proof_dir, "booking-no-slots", result)
+                return result
 
         # Find and click the matching slot by label text
         target_slot = None
@@ -189,8 +203,6 @@ async def book_slot(
         except Exception:
             pass
         raise
-    finally:
-        await page.close()
 
 
 async def _save_proof(page, proof_dir: Path, tag: str, result: dict) -> None:
