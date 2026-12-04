@@ -20,8 +20,10 @@ import asyncio
 import logging
 import random
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -41,11 +43,27 @@ FRAUD_SIGNALS = [
 LOGIN_TIMEOUT = 20
 
 
+def _kill_chrome() -> None:
+    """Kill all Chrome processes so the Cookies file is not locked."""
+    result = subprocess.run(
+        ["taskkill", "/F", "/IM", "chrome.exe"],
+        capture_output=True, text=True
+    )
+    if "SUCCESS" in result.stdout or "chrome.exe" in result.stdout:
+        log.info("Chrome processes terminated. Waiting for cleanup ...")
+        time.sleep(3)
+    else:
+        log.info("No Chrome processes found (already closed)")
+
+
 async def main(account_name: str, cfg_path: str, state_dir: str) -> int:
     cfg = load_config(cfg_path)
     acc = next((a for a in cfg.accounts if a.name == account_name), cfg.accounts[0])
     base = cfg.site.base_url.rstrip("/")
     st_path = storage_state_path(Path(state_dir), acc.name)
+
+    # ── Kill Chrome so Cookies file is not locked ─────────────────────────────
+    _kill_chrome()
 
     # ── Copy Chrome profile to a temp directory ──────────────────────────────
     src = CHROME_PROFILE_DIR

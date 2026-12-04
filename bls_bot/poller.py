@@ -40,6 +40,7 @@ async def poll_account(
     notifier: TelegramNotifier,
     stop: asyncio.Event,
     state_root: Path,
+    is_cdp: bool = False,
 ) -> None:
     s = cfg.settings
     acc_dir = state_root / account.name
@@ -64,7 +65,7 @@ async def poll_account(
                         await session.close()
                     netlog = NetLogger(acc_dir / "netlogs", account.name)
                     context = await open_account_context(
-                        browser, st_path, stealth=cfg.settings.stealth
+                        browser, st_path, stealth=cfg.settings.stealth, is_cdp=is_cdp
                     )
                     session = SiteSession(
                         context, cfg.site, account.email, account.password, st_path,

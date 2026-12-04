@@ -10,7 +10,7 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright
 
-from .browser import launch_browser
+from .browser import get_browser, launch_browser
 from .config import Config
 from .notifier import TelegramNotifier
 from .poller import poll_account
@@ -83,12 +83,14 @@ async def run(cfg: Config, state_root: Path) -> None:
             pass  # signal handlers unsupported on this platform (e.g. Windows)
 
     async with async_playwright() as pw:
-        browser = await launch_browser(
+        browser, is_cdp = await get_browser(
             pw, headless=cfg.settings.headless, channel=cfg.settings.browser_channel
         )
+        if is_cdp:
+            log.info("Connected to your real Chrome via CDP — Cloudflare bypass active")
         tasks = [
             asyncio.create_task(
-                poll_account(cfg, acc, browser, notifier, stop, state_root),
+                poll_account(cfg, acc, browser, notifier, stop, state_root, is_cdp=is_cdp),
                 name=f"poll:{acc.name}",
             )
             for acc in cfg.accounts
