@@ -512,9 +512,30 @@ class SiteSession:
                 )
                 await self._snapshot(page, "empty-unrecognised")
 
-        # Close the modal to leave page clean
-        await self._close_slot_modal(page, DIALOG_SEL)
+        if not slots:
+            await self._close_slot_modal(page, DIALOG_SEL)
+        # When slots are found, leave the modal open so the booker can act on it
         return slots
+
+    async def open_slot_modal(self):
+        """Open the slot selection modal and return the page. Used by booker."""
+        page = await self._get_page()
+        DIALOG_SEL = '[role="dialog"][data-state="open"]'
+        if await page.locator(DIALOG_SEL).count() > 0:
+            return page
+        more_btn = page.locator('button:has-text("More actions")').first
+        await more_btn.wait_for(state="visible", timeout=10_000)
+        await more_btn.click()
+        await asyncio.sleep(0.8)
+        await page.locator('text=Continue to slot selection').first.click()
+        await page.locator(DIALOG_SEL).wait_for(state="visible", timeout=15_000)
+        await asyncio.sleep(2)
+        return page
+
+    async def close_slot_modal(self):
+        """Close the slot selection modal. Used by booker after booking."""
+        page = await self._get_page()
+        await self._close_slot_modal(page, '[role="dialog"][data-state="open"]')
 
     async def _close_slot_modal(self, page, dialog_sel: str) -> None:
         """Close the slot selection dialog."""

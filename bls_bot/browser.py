@@ -85,6 +85,14 @@ async def open_account_context(
 
     context = await browser.new_context(**kwargs)
 
+    # Always hide navigator.webdriver — Playwright may set it even in CDP mode
+    await context.add_init_script("""
+        Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+        if (window.chrome) {
+            window.chrome.runtime = window.chrome.runtime || {};
+        }
+    """)
+
     if stealth:
         try:
             from playwright_stealth import Stealth  # type: ignore[import]
