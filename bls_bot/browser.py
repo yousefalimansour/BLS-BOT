@@ -77,12 +77,7 @@ async def open_account_context(
     patches to every page opened in this context before its first navigation.
     """
     if is_cdp:
-        contexts = browser.contexts
-        if contexts:
-            ctx = contexts[0]
-            log.info("browser: using Chrome's existing context (CDP mode)")
-            return ctx
-        log.warning("browser: CDP browser has no contexts, creating new one")
+        log.info("browser: CDP mode - creating isolated context (uses browser's TLS stack)")
 
     kwargs: dict = {}
     if storage_state and Path(storage_state).exists():

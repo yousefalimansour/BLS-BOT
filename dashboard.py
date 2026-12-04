@@ -26,6 +26,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 BOT_DIR = Path(__file__).resolve().parent
 PYTHON = str(BOT_DIR / ".venv" / "Scripts" / "python.exe")
 CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+BRAVE_EXE = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
 
 
 class BotState:
@@ -74,18 +75,21 @@ def _read_output(proc: subprocess.Popen):
     state.add_log(f"[dashboard] Bot stopped (exit code {proc.returncode})")
 
 
-def start_chrome():
-    """Launch Chrome with remote debugging port."""
+def start_browser():
+    """Launch Brave (or Chrome) with remote debugging port."""
+    import os
+    exe = BRAVE_EXE if os.path.exists(BRAVE_EXE) else CHROME_EXE
+    name = "Brave" if "Brave" in exe else "Chrome"
     try:
         subprocess.Popen(
-            [CHROME_EXE, "--remote-debugging-port=9222", "--restore-last-session"],
+            [exe, "--remote-debugging-port=9222", "--restore-last-session"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         state.chrome_started = True
-        state.add_log("[dashboard] Chrome started with --remote-debugging-port=9222")
+        state.add_log(f"[dashboard] {name} started with --remote-debugging-port=9222")
         return True
     except Exception as e:
-        state.add_log(f"[dashboard] Failed to start Chrome: {e}")
+        state.add_log(f"[dashboard] Failed to start {name}: {e}")
         return False
 
 
@@ -187,7 +191,7 @@ button:active { transform: translateY(0); }
     </div>
   </div>
   <div class="actions">
-    <button class="btn-chrome" id="btn-chrome" onclick="api('chrome')">1. Launch Chrome</button>
+    <button class="btn-chrome" id="btn-chrome" onclick="api('chrome')">1. Launch Browser</button>
     <button class="btn-start" id="btn-start" onclick="api('start')">2. Start Bot</button>
     <button class="btn-stop" id="btn-stop" onclick="api('stop')">Stop Bot</button>
   </div>
@@ -266,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/stop":
             self._json(stop_bot())
         elif self.path == "/api/chrome":
-            ok = start_chrome()
+            ok = start_browser()
             self._json({"ok": ok})
         else:
             self.send_error(404)

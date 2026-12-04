@@ -36,6 +36,7 @@ log = logging.getLogger("bootstrap_profile")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
 CHROME_PROFILE_DIR = Path(r"C:\Users\morad\AppData\Local\Google\Chrome\User Data")
+BRAVE_PROFILE_DIR = Path(r"C:\Users\morad\AppData\Local\BraveSoftware\Brave-Browser\User Data")
 
 FRAUD_SIGNALS = [
     "spainfraudcheck", "unusual activity detected", "BLS_Alert", "requires verification"

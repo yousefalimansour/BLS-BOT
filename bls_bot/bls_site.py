@@ -134,6 +134,7 @@ class SiteSession:
         storage_state_path: Path,
         signatures: dict[str, list[str]] | None = None,
         netlog: "NetLogger | None" = None,
+        is_cdp: bool = False,
     ):
         self._context = context
         self._base = site_cfg.base_url.rstrip("/")
@@ -148,26 +149,42 @@ class SiteSession:
         self._sig = signatures or {k: list(v) for k, v in DEFAULT_SIGNATURES.items()}
         self._last_state_save = 0.0
         self._netlog = netlog
-        # One persistent page — reused across login and availability checks so
-        # the server never sees a "new tab" that could trigger session invalidation.
+        self._is_cdp = is_cdp
         self._page = None
+        self._reused_existing_tab = False
         if netlog:
             netlog.attach(context)
 
     async def _get_page(self):
-        """Return the persistent page, creating it if needed."""
-        if self._page is None or self._page.is_closed():
-            self._page = await self._context.new_page()
+        """Return the persistent page.
+
+        In CDP mode, finds an existing BLS tab to avoid opening a new one
+        (which would trigger session invalidation). Falls back to creating
+        a new page if no BLS tab exists.
+        """
+        if self._page is not None and not self._page.is_closed():
+            return self._page
+        if self._is_cdp:
+            for p in self._context.pages:
+                if "blsinternational" in p.url and not p.url.startswith("blob:"):
+                    self._page = p
+                    self._reused_existing_tab = True
+                    log.info("CDP: reusing existing BLS tab (%s)", p.url)
+                    return self._page
+            log.info("CDP: no existing BLS tab found, creating one")
+            self._reused_existing_tab = False
+        self._page = await self._context.new_page()
         return self._page
 
     async def close(self) -> None:
         try:
-            if self._page and not self._page.is_closed():
+            if self._page and not self._page.is_closed() and not self._is_cdp:
                 await self._page.close()
         except Exception:
             pass
         try:
-            await self._context.close()
+            if not self._is_cdp:
+                await self._context.close()
         except Exception:
             pass
 
@@ -278,12 +295,23 @@ class SiteSession:
     # --- login -------------------------------------------------------------
 
     async def ensure_logged_in(self) -> None:
-        """Navigate to the login page on the persistent page; log in if needed.
+        """Ensure the session is authenticated.
 
-        Uses one persistent page across all operations so the server never sees
-        a new tab (which can trigger "Session invalidated for security").
+        In CDP mode, checks the existing BLS tab's state without navigating
+        away (which would break the React session). Only falls back to a
+        full login if the existing tab shows the login form.
         """
         page = await self._get_page()
+
+        if self._is_cdp and self._reused_existing_tab and "blsinternational" in page.url:
+            if self._netlog:
+                await self._netlog.capture(page, "login-page")
+            if await self._is_logged_in(page):
+                log.info("CDP: existing tab is authenticated, skipping login")
+                await self._refresh_state()
+                return
+            log.info("CDP: existing tab shows login form, will log in")
+
         response = await page.goto(
             self._login_url, wait_until="networkidle", timeout=30_000
         )
@@ -379,44 +407,127 @@ class SiteSession:
         return await page.goto(url, wait_until="networkidle", timeout=30_000)
 
     async def fetch_availability(self) -> dict[str, list[str]]:
-        """Return {date: [slot labels]} found on the configured check page.
+        """Return {date: [slot labels]} found via the slot selection modal.
 
-        Outcomes:
-          - {date: [...]}   slots are showing
-          - {}              page loaded, zero slots (matched no-slot signature,
-                            or an unrecognised empty page - logged + snapshotted
-                            so a stale selector is never silently a "no slots")
-          - raises          SessionExpired / ChallengeDetected / SiteBlocked /
-                            RateLimited / SiteOverloaded per _raise_for_page
-        An empty page never produces a NEW SLOTS alert.
+        Flow:
+          1. SPA-navigate to /manage-appointments
+          2. Click "More actions" > "Continue to slot selection"
+          3. Wait for the modal dialog to appear
+          4. Check for "No slots available right now" overlay
+          5. If no overlay, look for available calendar dates
+          6. Close the modal to leave the page clean for the next check
         """
         page = await self._get_page()
-        # SPA navigation keeps the authenticated React context alive.
-        # page.goto() would reload the app and re-run auth/session, which the
-        # server invalidates with 401 on the second load ("Session invalidated
-        # for security") even though the cookie is valid.
         response = await self._spa_navigate(page, self._check_url)
         if self._netlog:
             await self._netlog.capture(page, "check-page")
         await self._raise_for_page(page, response, "check page")
 
-        try:
-            await page.wait_for_selector(self._slot_selector, timeout=10_000)
-        except PlaywrightTimeoutError:
-            return await self._empty_result(page)
+        if await self._login_form_visible(page):
+            raise SessionExpired(
+                f"session logged out - check URL showed the login form ({page.url})"
+            )
 
-        slots: dict[str, list[str]] = {}
-        for el in await page.locator(self._slot_selector).all():
-            date = await el.get_attribute(self._date_attribute)
-            label = (await el.inner_text()).strip().replace("\n", " ")
-            if not date:
-                date = label[:32]
-            if date:
-                slots.setdefault(date, []).append(label)
+        slots = await self._open_slot_modal_and_check(page)
         if slots and self._netlog:
             await self._netlog.capture(page, "slots-found")
         await self._refresh_state()
         return slots
+
+    async def _open_slot_modal_and_check(self, page) -> dict[str, list[str]]:
+        """Open the slot selection modal and check for available slots."""
+        DIALOG_SEL = '[role="dialog"][data-state="open"]'
+
+        # If modal is already open from a previous check, close it first
+        if await page.locator(DIALOG_SEL).count() > 0:
+            close_btn = page.locator(f'{DIALOG_SEL} button:has-text("Close")').first
+            if await close_btn.count() > 0:
+                await close_btn.click()
+                await asyncio.sleep(1)
+
+        # Click "More actions" dropdown
+        more_btn = page.locator('button:has-text("More actions")').first
+        try:
+            await more_btn.wait_for(state="visible", timeout=10_000)
+        except PlaywrightTimeoutError:
+            log.warning("'More actions' button not found — page may have changed")
+            await self._snapshot(page, "no-more-actions")
+            return {}
+        await more_btn.click()
+        await asyncio.sleep(0.8 + random.random() * 0.5)
+
+        # Click "Continue to slot selection"
+        continue_btn = page.locator('text=Continue to slot selection').first
+        try:
+            await continue_btn.wait_for(state="visible", timeout=5_000)
+        except PlaywrightTimeoutError:
+            log.warning("'Continue to slot selection' not in dropdown")
+            await page.keyboard.press("Escape")
+            await self._snapshot(page, "no-continue-btn")
+            return {}
+        await continue_btn.click()
+
+        # Wait for the dialog to appear
+        try:
+            await page.locator(DIALOG_SEL).wait_for(state="visible", timeout=15_000)
+        except PlaywrightTimeoutError:
+            log.warning("slot selection dialog did not appear")
+            await self._snapshot(page, "no-dialog")
+            return {}
+        await asyncio.sleep(2 + random.random())
+
+        if self._netlog:
+            await self._netlog.capture(page, "slot-dialog")
+
+        text = await self._content(page)
+        slots: dict[str, list[str]] = {}
+
+        if self._match(text, "no_slots"):
+            log.info("no-slot signature matched - zero slots available")
+        else:
+            # Look for available day buttons in the calendar
+            day_buttons = page.locator(
+                f'{DIALOG_SEL} button[name="day"]:not([disabled]), '
+                f'{DIALOG_SEL} td[role="gridcell"] button:not([disabled]):not([aria-disabled="true"]), '
+                f'{DIALOG_SEL} [data-day]:not([aria-disabled="true"])'
+            )
+            count = await day_buttons.count()
+            if count > 0:
+                log.info("found %d available day(s) in calendar!", count)
+                await self._snapshot(page, "slots-available")
+                for i in range(count):
+                    el = day_buttons.nth(i)
+                    label = (await el.inner_text()).strip()
+                    date_attr = (
+                        await el.get_attribute("data-day")
+                        or await el.get_attribute("data-date")
+                        or await el.get_attribute("aria-label")
+                        or label
+                    )
+                    slots.setdefault(date_attr, []).append(f"Day {label}")
+            else:
+                log.warning(
+                    "dialog open but no known no-slot text and no day buttons; "
+                    "saving snapshot"
+                )
+                await self._snapshot(page, "empty-unrecognised")
+
+        # Close the modal to leave page clean
+        await self._close_slot_modal(page, DIALOG_SEL)
+        return slots
+
+    async def _close_slot_modal(self, page, dialog_sel: str) -> None:
+        """Close the slot selection dialog."""
+        try:
+            close_btn = page.locator(f'{dialog_sel} button:has-text("Close")').first
+            if await close_btn.count() > 0 and await close_btn.is_visible():
+                await close_btn.click()
+                await asyncio.sleep(0.5)
+                return
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(0.5)
+        except Exception:
+            pass
 
     async def _empty_result(self, page) -> dict[str, list[str]]:
         """No slot elements matched - decide what that actually means."""

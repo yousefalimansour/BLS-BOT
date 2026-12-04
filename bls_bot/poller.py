@@ -69,7 +69,7 @@ async def poll_account(
                     )
                     session = SiteSession(
                         context, cfg.site, account.email, account.password, st_path,
-                        signatures=cfg.signatures, netlog=netlog,
+                        signatures=cfg.signatures, netlog=netlog, is_cdp=is_cdp,
                     )
                     await session.ensure_logged_in()
                     healthy = True
