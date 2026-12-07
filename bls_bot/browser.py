@@ -93,7 +93,7 @@ async def open_account_context(
         }
     """)
 
-    if stealth:
+    if stealth and not is_cdp:
         try:
             from playwright_stealth import Stealth  # type: ignore[import]
 
@@ -109,5 +109,7 @@ async def open_account_context(
                 "stealth=true in config but playwright-stealth is not installed; "
                 "run: pip install playwright-stealth"
             )
+    elif stealth and is_cdp:
+        log.info("browser: skipping stealth patches in CDP mode (real browser fingerprint)")
 
     return context

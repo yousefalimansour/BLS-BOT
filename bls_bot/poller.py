@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from pathlib import Path
 
-from .bls_site import PollProblem, SiteSession
+from .bls_site import PollProblem, RateLimited, SiteBlocked, SiteSession
 from .booker import book_slot
 from .browser import open_account_context
 from .config import AccountCfg, Config
@@ -57,12 +58,26 @@ async def poll_account(
     try:
         while not stop.is_set():
             try:
+                # Proactive session rotation: close + re-login before the
+                # 15-min server-side session kill (we rotate at 12 min).
+                if healthy and session is not None and session.needs_rotation():
+                    age = int(session.session_age())
+                    log.info(
+                        "[%s] session age %ds >= limit, rotating proactively",
+                        account.name, age,
+                    )
+                    healthy = False  # triggers rebuild below
+
                 if not healthy:
                     if session is not None:
                         if netlog is not None:
                             await netlog.close()
                             netlog = None
                         await session.close()
+                    # Brief pause between close and re-login to look natural
+                    await _sleep_or_stop(stop, 3 + random.random() * 5)
+                    if stop.is_set():
+                        break
                     netlog = NetLogger(acc_dir / "netlogs", account.name)
                     context = await open_account_context(
                         browser, st_path, stealth=cfg.settings.stealth, is_cdp=is_cdp
@@ -70,13 +85,14 @@ async def poll_account(
                     session = SiteSession(
                         context, cfg.site, account.email, account.password, st_path,
                         signatures=cfg.signatures, netlog=netlog, is_cdp=is_cdp,
+                        session_max_age=s.session_max_age_seconds,
                     )
                     await session.ensure_logged_in()
                     healthy = True
                     problems = 0
                     backoff = s.backoff_initial_seconds
                     await notifier.send(
-                        f"[{account.name}] monitor running - session warm.", urgent=False
+                        f"[{account.name}] session (re)started - monitoring.", urgent=False
                     )
 
                 slots = await session.fetch_availability()
@@ -90,6 +106,25 @@ async def poll_account(
 
                 problems += 1
                 log.warning("[%s] %s (#%d): %s", account.name, exc.label, problems, exc)
+
+                # Rate-limited or blocked while not yet logged in: jumping
+                # straight back to ensure_logged_in() would burn another
+                # login attempt against the limit.  Use a much longer floor.
+                if isinstance(exc, (RateLimited, SiteBlocked)) and not healthy:
+                    wait = max(backoff, 600)  # at least 10 min
+                    log.warning(
+                        "[%s] rate-limited during login — waiting %ds before retrying",
+                        account.name, int(wait),
+                    )
+                    await notifier.send(
+                        f"[{account.name}] {exc.label} during LOGIN — "
+                        f"cooling off {int(wait)}s before next attempt.",
+                        urgent=True,
+                    )
+                    await _sleep_or_stop(stop, wait)
+                    backoff = min(wait * 2, s.backoff_max_seconds)
+                    continue
+
                 if exc.alert:
                     await notifier.send(
                         f"[{account.name}] {exc.label} (#{problems}) - backing off "

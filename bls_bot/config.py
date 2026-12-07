@@ -101,19 +101,15 @@ class SettingsCfg:
     max_interval_seconds: float = 90.0
     backoff_initial_seconds: float = 120.0
     backoff_max_seconds: float = 1800.0
-    # Short retry after a transient site overload (5xx / "temporarily
-    # unavailable"). Kept well below backoff_initial so a drop is not missed
-    # while the site is briefly struggling; no alert is sent for these.
     overloaded_retry_seconds: float = 30.0
     max_consecutive_challenges: int = 3
     heartbeat_hours: float = 6.0
+    # Proactive session rotation: close + re-login before the server kills
+    # the session. BLS kills sessions after ~15 min; we rotate at 12 min.
+    session_max_age_seconds: float = 720.0
     headless: bool = True
     log_level: str = "INFO"
-    # Anti-detection options (see README "Bypassing Cloudflare bot detection"):
-    # stealth: inject playwright-stealth patches to hide automation fingerprints
     stealth: bool = False
-    # browser_channel: "" = bundled Chromium (default), "chrome" = real installed
-    # Chrome, "msedge" = Edge. Real Chrome has genuine GPU/plugin fingerprints.
     browser_channel: str = ""
 
 
@@ -191,6 +187,7 @@ def load_config(path: str | Path) -> Config:
             overloaded_retry_seconds=float(settings_raw.get("overloaded_retry_seconds", 30)),
             max_consecutive_challenges=int(settings_raw.get("max_consecutive_challenges", 3)),
             heartbeat_hours=float(settings_raw.get("heartbeat_hours", 6)),
+            session_max_age_seconds=float(settings_raw.get("session_max_age_seconds", 720)),
             headless=bool(settings_raw.get("headless", True)),
             log_level=str(settings_raw.get("log_level", "INFO")),
             stealth=bool(settings_raw.get("stealth", False)),

@@ -21,6 +21,6 @@ async def human_sleep(min_seconds: float, max_seconds: float) -> float:
     return delay
 
 
-async def brief_pause(low: float = 1.0, high: float = 3.0) -> None:
+async def brief_pause(low: float = 0.5, high: float = 1.5) -> None:
     """Short pause after acting on a finding - no machine-gun follow-ups."""
     await asyncio.sleep(random.uniform(low, high))

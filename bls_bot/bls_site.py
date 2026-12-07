@@ -26,6 +26,8 @@ from .netlog import NetLogger
 
 log = logging.getLogger(__name__)
 
+DEFAULT_SESSION_MAX_AGE = 12 * 60  # fallback; config overrides this
+
 # Generic guess at the login form's email field - replace with the real
 # attributes from recon (RECON-CHECKLIST step 1). scripts/bootstrap_session.py
 # imports this too, so there is one place to fix it.
@@ -135,6 +137,7 @@ class SiteSession:
         signatures: dict[str, list[str]] | None = None,
         netlog: "NetLogger | None" = None,
         is_cdp: bool = False,
+        session_max_age: float = DEFAULT_SESSION_MAX_AGE,
     ):
         self._context = context
         self._base = site_cfg.base_url.rstrip("/")
@@ -152,6 +155,9 @@ class SiteSession:
         self._is_cdp = is_cdp
         self._page = None
         self._reused_existing_tab = False
+        self._session_started = time.monotonic()
+        self._session_max_age = session_max_age
+        self._poll_count = 0
         if netlog:
             netlog.attach(context)
 
@@ -178,13 +184,38 @@ class SiteSession:
 
     async def close(self) -> None:
         try:
-            if self._page and not self._page.is_closed() and not self._is_cdp:
+            if self._page and not self._page.is_closed():
                 await self._page.close()
         except Exception:
             pass
+        self._page = None
         try:
-            if not self._is_cdp:
-                await self._context.close()
+            await self._context.close()
+        except Exception:
+            pass
+
+    def session_age(self) -> float:
+        return time.monotonic() - self._session_started
+
+    def needs_rotation(self) -> bool:
+        return self.session_age() >= self._session_max_age
+
+    def reset_session_timer(self) -> None:
+        self._session_started = time.monotonic()
+        self._poll_count = 0
+
+    async def _human_mouse_scroll(self, page) -> None:
+        """Simulate human-like mouse movement and scroll to look organic."""
+        try:
+            vw = page.viewport_size or {"width": 1280, "height": 720}
+            w, h = vw["width"], vw["height"]
+            x = random.randint(int(w * 0.2), int(w * 0.8))
+            y = random.randint(int(h * 0.2), int(h * 0.6))
+            await page.mouse.move(x, y, steps=random.randint(5, 15))
+            await asyncio.sleep(random.uniform(0.3, 0.8))
+            scroll_y = random.randint(50, 300) * random.choice([1, -1])
+            await page.mouse.wheel(0, scroll_y)
+            await asyncio.sleep(random.uniform(0.2, 0.5))
         except Exception:
             pass
 
@@ -338,35 +369,60 @@ class SiteSession:
             )
 
         log.info("logging in as %s", self._email)
-        # Type key-by-key with realistic delays — reCAPTCHA Enterprise scores
-        # keystroke patterns; fill() sends the whole value at once (bot-like).
+        await self._human_mouse_scroll(page)
+        await asyncio.sleep(0.2 + random.random() * 0.3)
+
         await email_field.click()
-        await asyncio.sleep(0.3 + random.random() * 0.3)
-        await email_field.type(self._email, delay=60 + random.random() * 60)
-        await asyncio.sleep(0.4 + random.random() * 0.4)
+        await asyncio.sleep(0.1 + random.random() * 0.2)
+        await email_field.type(self._email, delay=30 + random.random() * 30)
+        await asyncio.sleep(0.2 + random.random() * 0.2)
+
+        # Mouse drift between fields
+        try:
+            bbox = await password_field.bounding_box()
+            if bbox:
+                tx = bbox["x"] + random.uniform(5, bbox["width"] - 5)
+                ty = bbox["y"] + random.uniform(2, bbox["height"] - 2)
+                await page.mouse.move(tx, ty, steps=random.randint(8, 20))
+                await asyncio.sleep(0.2 + random.random() * 0.3)
+        except Exception:
+            pass
+
         await password_field.click()
-        await asyncio.sleep(0.3 + random.random() * 0.2)
-        await password_field.type(self._password, delay=70 + random.random() * 50)
-        await asyncio.sleep(1.2 + random.random() * 0.8)
+        await asyncio.sleep(0.1 + random.random() * 0.2)
+        await password_field.type(self._password, delay=30 + random.random() * 30)
+        await asyncio.sleep(0.8 + random.random() * 0.5)
         # Try the submit button first; fall back to Enter on the password field
         submit_loc = page.locator(
             'button[type="submit"], input[type="submit"], '
             'button:has-text("Login"), button:has-text("Sign in")'
         )
-        if await submit_loc.count() > 0:
-            await submit_loc.first.click()
+        btn_count = await submit_loc.count()
+        log.debug("login submit: found %d button(s)", btn_count)
+        if btn_count > 0:
+            btn = submit_loc.first
+            # Scroll into view + JS click as fallback if normal click doesn't navigate
+            await btn.scroll_into_view_if_needed()
+            await asyncio.sleep(0.2)
+            await btn.click()
+            log.debug("login submit: clicked button")
         else:
             await password_field.press("Enter")
-        # Wait up to 15 s for the reCAPTCHA -> login POST -> redirect cycle
+            log.debug("login submit: pressed Enter on password field")
+        # Wait up to 30s for the reCAPTCHA verification + login POST + redirect.
+        # The button changes to "Verifying..." during invisible CAPTCHA; this
+        # can take 10-20s before the actual login POST fires.
         try:
             await page.wait_for_url(
                 lambda url: any(
                     p in url for p in ("/my-account", "/manage", "/booking", "/appointments")
                 ),
-                timeout=15_000,
+                timeout=30_000,
             )
         except Exception:
-            await page.wait_for_load_state("networkidle", timeout=12_000)
+            # URL didn't change yet — wait for networkidle then check again
+            log.debug("login submit: URL unchanged after 30s, waiting for networkidle")
+            await page.wait_for_load_state("networkidle", timeout=15_000)
         if self._netlog:
             await self._netlog.capture(page, "after-login-submit")
 
@@ -378,6 +434,14 @@ class SiteSession:
             )
         await self._save_state()
         log.info("login OK, storage state saved")
+
+        # Pre-navigate to the check URL via SPA routing while the React auth
+        # context is fresh — avoids the first poll doing a full page.goto()
+        # that would trigger a 401.
+        if self._check_url and "manage" in self._check_url.lower():
+            await asyncio.sleep(0.5 + random.random() * 0.5)
+            await self._spa_navigate(page, self._check_url)
+            log.info("pre-navigated to %s after login", self._check_url)
 
     # --- availability ------------------------------------------------------
 
@@ -393,17 +457,50 @@ class SiteSession:
         Returns the Playwright Response when a full goto() was used, or None
         for a SPA link-click (no HTTP response object in that case).
         """
-        # Try to find an internal anchor link pointing to the target path
         target_path = url.split(self._base)[-1] if self._base in url else url
+
+        # Already on the target page — no navigation needed
+        if target_path and target_path in page.url:
+            return None
+
+        # Strategy 1: exact href match
+        # Strategy 2: partial href match (contains the path segment)
+        # Strategy 3: text-based match ("Manage" for /manage-appointments)
+        path_segment = target_path.strip("/").split("/")[0] if target_path else ""
+        text_label = path_segment.replace("-", " ").title() if path_segment else ""
+        candidates = [
+            f'a[href="{target_path}"]',
+            f'a[href*="{target_path}"]',
+        ]
+        if text_label:
+            candidates.append(f'a:has-text("{text_label}")')
+
+        for selector in candidates:
+            try:
+                link = page.locator(selector).first
+                if await link.count() > 0 and await link.is_visible():
+                    await link.click()
+                    await page.wait_for_load_state("networkidle", timeout=20_000)
+                    log.debug("SPA-navigated via %s", selector)
+                    return None
+            except Exception:
+                continue
+
+        # Strategy 4: pushState via JS (keeps React router context alive)
         try:
-            link = page.locator(f'a[href="{target_path}"]').first
-            if await link.count() > 0 and await link.is_visible():
-                await link.click()
-                await page.wait_for_load_state("networkidle", timeout=20_000)
+            await page.evaluate(f"""() => {{
+                window.history.pushState(null, '', '{target_path}');
+                window.dispatchEvent(new PopStateEvent('popstate'));
+            }}""")
+            await page.wait_for_load_state("networkidle", timeout=15_000)
+            if target_path in page.url:
+                log.debug("SPA-navigated via pushState for %s", target_path)
                 return None
         except Exception:
             pass
-        # Fallback: full navigation — return the response so callers can inspect status
+
+        # Last resort: full navigation
+        log.warning("SPA nav failed for %s, falling back to page.goto()", target_path)
         return await page.goto(url, wait_until="networkidle", timeout=30_000)
 
     async def fetch_availability(self) -> dict[str, list[str]]:
@@ -417,7 +514,11 @@ class SiteSession:
           5. If no overlay, look for available calendar dates
           6. Close the modal to leave the page clean for the next check
         """
+        self._poll_count += 1
         page = await self._get_page()
+
+        await self._human_mouse_scroll(page)
+
         response = await self._spa_navigate(page, self._check_url)
         if self._netlog:
             await self._netlog.capture(page, "check-page")
@@ -445,6 +546,10 @@ class SiteSession:
                 await close_btn.click()
                 await asyncio.sleep(1)
 
+        # Human-like: scroll and move mouse before interacting
+        await self._human_mouse_scroll(page)
+        await asyncio.sleep(0.5 + random.random() * 1.0)
+
         # Click "More actions" dropdown
         more_btn = page.locator('button:has-text("More actions")').first
         try:
@@ -453,6 +558,19 @@ class SiteSession:
             log.warning("'More actions' button not found — page may have changed")
             await self._snapshot(page, "no-more-actions")
             return {}
+
+        # Move mouse to button before clicking
+        try:
+            bbox = await more_btn.bounding_box()
+            if bbox:
+                await page.mouse.move(
+                    bbox["x"] + random.uniform(5, bbox["width"] - 5),
+                    bbox["y"] + random.uniform(2, bbox["height"] - 2),
+                    steps=random.randint(8, 20),
+                )
+                await asyncio.sleep(0.2 + random.random() * 0.3)
+        except Exception:
+            pass
         await more_btn.click()
         await asyncio.sleep(0.8 + random.random() * 0.5)
 
